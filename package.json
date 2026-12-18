@@ -1,0 +1,14 @@
+{
+  "name": "spendflow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SpendFlow - Simple Voice-Based Company Expense Tracker",
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build:client": "npm --prefix client run build",
+    "test:server": "npm --prefix server test",
+    "check:db": "npm --prefix server run check:db",
+    "seed:admin": "npm --prefix server run seed:admin"
+  }
+}
