@@ -55,6 +55,7 @@ export function createAdminRouter({
   AudioSessionModel = AudioSession,
   paymentProofStorageDir,
   paymentProofCleanupFn = removeApprovedExpenseProof,
+  blobClient,
   requireAuth,
   requireRole
 }) {
@@ -176,7 +177,8 @@ export function createAdminRouter({
       if (expense.status === 'approved' && expense.proofFilename) {
         await paymentProofCleanupFn(expense, {
           ExpenseModel,
-          directory: paymentProofStorageDir
+          directory: paymentProofStorageDir,
+          blobClient
         });
       }
     }

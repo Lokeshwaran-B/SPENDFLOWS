@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
 import { getDbStatus, isMongoConnectionError } from './config/db.js';
-import { env } from './config/env.js';
+import { env, resolveAllowedOrigins } from './config/env.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { createRequireDatabase } from './middleware/dbReady.js';
 import { createAuthRouter } from './routes/authRoutes.js';
@@ -30,6 +30,7 @@ import { createGeminiExpenseService } from './services/geminiExpenseService.js';
  *   audioRetentionPolicy?: string,
  *   uploadDir?: string,
  *   paymentProofUploadDir?: string,
+ *   blobClient?: object,
  *   UserModel?: object,
  *   ProjectModel?: object,
  *   ExpenseModel?: object,
@@ -38,7 +39,7 @@ import { createGeminiExpenseService } from './services/geminiExpenseService.js';
  */
 export function createApp(options = {}) {
   const app = express();
-  const clientUrl = options.clientUrl || 'http://localhost:5173';
+  const allowedOrigins = resolveAllowedOrigins(options.clientUrl || env.clientUrl);
   const getDbStatusFn = options.getDbStatusFn || getDbStatus;
   const jwtSecret = options.jwtSecret !== undefined ? options.jwtSecret : env.jwtSecret;
   const jwtExpiresIn = options.jwtExpiresIn || env.jwtExpiresIn || '7d';
@@ -48,7 +49,9 @@ export function createApp(options = {}) {
   const geminiMaxRetries =
     options.geminiMaxRetries !== undefined ? options.geminiMaxRetries : env.geminiMaxRetries;
   const maxAudioSizeBytes = (options.maxAudioSizeMb || env.maxAudioSizeMb || 15) * 1024 * 1024;
-  const audioRetentionPolicy = options.audioRetentionPolicy || env.audioRetentionPolicy || 'delete_after_confirm';
+  const audioRetentionPolicy =
+    options.audioRetentionPolicy || env.audioRetentionPolicy || 'delete_after_extract';
+  const useMemoryUploads = options.blobClient ? true : undefined;
 
   const usesInjectedModels = Boolean(
     options.UserModel || options.ProjectModel || options.ExpenseModel || options.AudioSessionModel
@@ -69,10 +72,12 @@ export function createApp(options = {}) {
 
   const audioUploadMiddleware = createAudioUploadMiddleware({
     maxFileSizeBytes: maxAudioSizeBytes,
-    uploadDir: options.uploadDir
+    uploadDir: options.uploadDir,
+    useMemoryStorage: useMemoryUploads
   });
   const paymentProofUploadMiddleware = createPaymentProofUploadMiddleware({
-    uploadDir: options.paymentProofUploadDir
+    uploadDir: options.paymentProofUploadDir,
+    useMemoryStorage: useMemoryUploads
   });
 
   const geminiService =
@@ -86,7 +91,12 @@ export function createApp(options = {}) {
 
   app.use(
     cors({
-      origin: clientUrl,
+      origin(origin, callback) {
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+          return callback(null, true);
+        }
+        return callback(new Error('Origin not allowed by CORS'));
+      },
       credentials: true
     })
   );
@@ -145,7 +155,9 @@ export function createApp(options = {}) {
       ProjectModel: options.ProjectModel,
       audioUploadMiddleware,
       paymentProofUploadMiddleware,
+      audioUploadDir: options.uploadDir,
       paymentProofStorageDir: options.paymentProofUploadDir,
+      blobClient: options.blobClient,
       geminiService,
       audioRetentionPolicy,
       requireAuth
@@ -158,6 +170,7 @@ export function createApp(options = {}) {
     createExpenseRouter({
       ExpenseModel: options.ExpenseModel,
       paymentProofStorageDir: options.paymentProofUploadDir,
+      blobClient: options.blobClient,
       requireAuth
     })
   );
@@ -172,6 +185,7 @@ export function createApp(options = {}) {
       AudioSessionModel: options.AudioSessionModel,
       paymentProofStorageDir: options.paymentProofUploadDir,
       paymentProofCleanupFn: options.paymentProofCleanupFn,
+      blobClient: options.blobClient,
       requireAuth,
       requireRole
     })

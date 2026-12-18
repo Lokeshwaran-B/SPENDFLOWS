@@ -1,12 +1,22 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  deleteBlob,
+  getBlobBuffer,
+  isBlobStorageConfigured,
+  putBlob
+} from './blobStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const PAYMENT_PROOF_DIR = path.resolve(__dirname, '../../uploads/payment-proofs');
+export const PAYMENT_PROOF_DIR =
+  process.env.VERCEL === '1'
+    ? path.join(os.tmpdir(), 'spendflow-payment-proofs')
+    : path.resolve(__dirname, '../../uploads/payment-proofs');
 
 const ALLOWED_EXTENSIONS = {
   'application/pdf': ['.pdf'],
@@ -41,6 +51,13 @@ export function resolvePaymentProofPath(filename, directory = PAYMENT_PROOF_DIR)
     throw new Error('Invalid payment proof file reference');
   }
   return path.join(directory, filename);
+}
+
+export function getPaymentProofBlobPathname(filename) {
+  if (typeof filename !== 'string' || !SAFE_FILENAME_PATTERN.test(filename)) {
+    throw new Error('Invalid payment proof file reference');
+  }
+  return `payment-proofs/${filename}`;
 }
 
 export function sanitizePaymentProofName(originalName = '') {
@@ -81,8 +98,71 @@ export async function hasValidPaymentProofSignature(filePath, mimeType) {
   }
 }
 
-export async function deletePaymentProofFile(filename, directory = PAYMENT_PROOF_DIR) {
-  const filePath = resolvePaymentProofPath(filename, directory);
+/**
+ * Stores a temporary payment proof in Vercel Blob (when configured) or local disk.
+ */
+export async function savePaymentProofBuffer({
+  buffer,
+  filename,
+  mimeType,
+  directory,
+  blobClient
+}) {
+  const safeFilename = filename || buildPaymentProofFilename(mimeType, 'proof');
+  if (!directory && (blobClient || isBlobStorageConfigured())) {
+    const blobPath = getPaymentProofBlobPathname(safeFilename);
+    await putBlob(blobPath, buffer, {
+      contentType: mimeType || 'application/octet-stream',
+      blobClient
+    });
+    return { filename: safeFilename, storageType: 'blob' };
+  }
+
+  const targetDir = ensurePaymentProofDir(directory || PAYMENT_PROOF_DIR);
+  const filePath = resolvePaymentProofPath(safeFilename, targetDir);
+  await fs.promises.writeFile(filePath, buffer);
+  return { filename: safeFilename, storageType: 'local', filePath };
+}
+
+/**
+ * Reads a payment proof buffer from Vercel Blob or local disk.
+ */
+export async function readPaymentProofBuffer({
+  filename,
+  directory,
+  blobClient
+}) {
+  if (!directory && (blobClient || isBlobStorageConfigured())) {
+    const blobPath = getPaymentProofBlobPathname(filename);
+    try {
+      return await getBlobBuffer(blobPath, { blobClient });
+    } catch (error) {
+      const localPath = resolvePaymentProofPath(filename, PAYMENT_PROOF_DIR);
+      if (fs.existsSync(localPath)) {
+        return { buffer: await fs.promises.readFile(localPath), contentType: '' };
+      }
+      throw error;
+    }
+  }
+
+  const filePath = resolvePaymentProofPath(filename, directory || PAYMENT_PROOF_DIR);
+  return {
+    buffer: await fs.promises.readFile(filePath),
+    contentType: ''
+  };
+}
+
+export async function deletePaymentProofFile(
+  filename,
+  directory = PAYMENT_PROOF_DIR,
+  { blobClient, useBlob = !directory && isBlobStorageConfigured() } = {}
+) {
+  const blobPath = getPaymentProofBlobPathname(filename);
+  if (blobClient || useBlob) {
+    await deleteBlob(blobPath, { blobClient });
+  }
+
+  const filePath = resolvePaymentProofPath(filename, directory || PAYMENT_PROOF_DIR);
   try {
     await fs.promises.unlink(filePath);
   } catch (error) {

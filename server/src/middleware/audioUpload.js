@@ -5,28 +5,37 @@ import {
   isSupportedAudioFile,
   TEMP_AUDIO_DIR
 } from '../services/audioStorage.js';
+import { isBlobStorageConfigured } from '../services/blobStorage.js';
 
 /**
  * Builds multer middleware for temporary authenticated audio uploads.
- * @param {{ maxFileSizeBytes?: number, uploadDir?: string }} [options]
+ * Uses memoryStorage when Vercel Blob storage is active (no local persistent disk),
+ * and diskStorage for local/test temp directories.
+ * @param {{ maxFileSizeBytes?: number, uploadDir?: string, useMemoryStorage?: boolean }} [options]
  */
 export function createAudioUploadMiddleware(options = {}) {
   const maxFileSizeBytes = options.maxFileSizeBytes || 15 * 1024 * 1024;
   const uploadDir = options.uploadDir || TEMP_AUDIO_DIR;
+  const useMemoryStorage =
+    options.useMemoryStorage !== undefined
+      ? options.useMemoryStorage
+      : !options.uploadDir && isBlobStorageConfigured();
 
-  const storage = multer.diskStorage({
-    destination(_req, _file, cb) {
-      try {
-        ensureTempAudioDir(uploadDir);
-        cb(null, uploadDir);
-      } catch (err) {
-        cb(err);
-      }
-    },
-    filename(_req, file, cb) {
-      cb(null, buildSafeAudioFilename(file.mimetype, file.originalname));
-    }
-  });
+  const storage = useMemoryStorage
+    ? multer.memoryStorage()
+    : multer.diskStorage({
+        destination(_req, _file, cb) {
+          try {
+            ensureTempAudioDir(uploadDir);
+            cb(null, uploadDir);
+          } catch (err) {
+            cb(err);
+          }
+        },
+        filename(_req, file, cb) {
+          cb(null, buildSafeAudioFilename(file.mimetype, file.originalname));
+        }
+      });
 
   const upload = multer({
     storage,

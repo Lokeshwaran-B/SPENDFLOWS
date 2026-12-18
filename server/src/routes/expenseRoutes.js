@@ -1,7 +1,12 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { Expense } from '../models/Expense.js';
-import { resolvePaymentProofPath, sanitizePaymentProofName } from '../services/paymentProofStorage.js';
+import {
+  readPaymentProofBuffer,
+  resolvePaymentProofPath,
+  sanitizePaymentProofName
+} from '../services/paymentProofStorage.js';
+import { isBlobStorageConfigured } from '../services/blobStorage.js';
 
 async function resolveExpenseList(query) {
   let current = query;
@@ -57,6 +62,7 @@ function summarizeExpenses(expenses) {
 export function createExpenseRouter({
   ExpenseModel = Expense,
   paymentProofStorageDir,
+  blobClient,
   requireAuth
 }) {
   const router = express.Router();
@@ -88,13 +94,33 @@ export function createExpenseRouter({
         return res.status(404).json({ ok: false, error: 'Payment proof not found' });
       }
 
-      const filePath = resolvePaymentProofPath(expense.proofFilename, paymentProofStorageDir);
+      const safeName = sanitizePaymentProofName(expense.proofOriginalName);
       res.set('X-Content-Type-Options', 'nosniff');
       res.set('Cache-Control', 'private, no-store');
+
+      if (!paymentProofStorageDir && (blobClient || isBlobStorageConfigured())) {
+        try {
+          const { buffer, contentType } = await readPaymentProofBuffer({
+            filename: expense.proofFilename,
+            directory: paymentProofStorageDir,
+            blobClient
+          });
+          res.type(expense.proofMimeType || contentType || 'application/octet-stream');
+          res.set('Content-Disposition', `attachment; filename="${safeName}"`);
+          return res.status(200).send(buffer);
+        } catch (err) {
+          if (err?.code === 'ENOENT' || err?.name === 'BlobNotFoundError') {
+            return res.status(404).json({ ok: false, error: 'Payment proof file not found' });
+          }
+          return next(err);
+        }
+      }
+
+      const filePath = resolvePaymentProofPath(expense.proofFilename, paymentProofStorageDir);
       res.type(expense.proofMimeType || 'application/octet-stream');
       return res.download(
         filePath,
-        sanitizePaymentProofName(expense.proofOriginalName),
+        safeName,
         (err) => {
           if (!err) return;
           if (res.headersSent) return next(err);

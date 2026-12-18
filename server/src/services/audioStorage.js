@@ -1,12 +1,23 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  deleteBlob,
+  getBlobBuffer,
+  isBlobStorageConfigured,
+  isBlobUrl,
+  putBlob
+} from './blobStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const TEMP_AUDIO_DIR = path.resolve(__dirname, '../../uploads/temp');
+export const TEMP_AUDIO_DIR =
+  process.env.VERCEL === '1'
+    ? path.join(os.tmpdir(), 'spendflow-temp-audio')
+    : path.resolve(__dirname, '../../uploads/temp');
 
 const MIME_TO_EXT = {
   'audio/mpeg': '.mp3',
@@ -92,23 +103,73 @@ export function sanitizeOriginalFilename(originalName = '') {
 }
 
 /**
- * Deletes a temporary audio file and reports true ONLY when unlink succeeds.
+ * Stores an uploaded audio buffer temporarily (Vercel Blob when configured, otherwise local temp dir).
+ */
+export async function saveTempAudioBuffer({
+  buffer,
+  mimeType,
+  originalName,
+  uploadDir,
+  blobClient
+}) {
+  const safeName = buildSafeAudioFilename(mimeType, originalName);
+  if (!uploadDir && (blobClient || isBlobStorageConfigured())) {
+    const result = await putBlob(`temp-audio/${safeName}`, buffer, {
+      contentType: mimeType || 'application/octet-stream',
+      blobClient
+    });
+    return result.url;
+  }
+
+  const targetDir = ensureTempAudioDir(uploadDir || TEMP_AUDIO_DIR);
+  const fullPath = path.join(targetDir, safeName);
+  await fs.promises.writeFile(fullPath, buffer);
+  return fullPath;
+}
+
+/**
+ * Reads a temporary audio file from either Vercel Blob or local disk.
+ */
+export async function readTempAudioBuffer(filePathOrUrl, { blobClient } = {}) {
+  if (!filePathOrUrl || typeof filePathOrUrl !== 'string') {
+    throw new Error('Temporary audio file is missing on the server');
+  }
+  if (isBlobUrl(filePathOrUrl)) {
+    const { buffer } = await getBlobBuffer(filePathOrUrl, { blobClient });
+    return buffer;
+  }
+  if (!fs.existsSync(filePathOrUrl)) {
+    throw new Error('Temporary audio file is missing on the server');
+  }
+  return fs.promises.readFile(filePathOrUrl);
+}
+
+/**
+ * Deletes a temporary audio file (local disk or Vercel Blob) and reports true ONLY when deletion succeeds.
  * @param {string} filePath
  */
-export async function deleteTempAudioFile(filePath) {
+export async function deleteTempAudioFile(filePath, { blobClient } = {}) {
   if (!filePath || typeof filePath !== 'string') {
-    return { deleted: false, error: 'No temporary file path recorded' };
+    return { deleted: false, deletedAt: null, error: 'No temporary file path recorded' };
   }
   try {
+    if (isBlobUrl(filePath)) {
+      await deleteBlob(filePath, { blobClient });
+      return { deleted: true, deletedAt: new Date(), error: '' };
+    }
     await fs.promises.unlink(filePath);
     return { deleted: true, deletedAt: new Date(), error: '' };
   } catch (err) {
-    return { deleted: false, deletedAt: null, error: err.message || 'Failed to delete temporary audio file' };
+    return {
+      deleted: false,
+      deletedAt: null,
+      error: err.message || 'Failed to delete temporary audio file'
+    };
   }
 }
 
 /**
- * Cleans up abandoned temporary audio files older than maxAgeMs.
+ * Cleans up abandoned temporary audio files older than maxAgeMs on local disk.
  */
 export async function cleanupAbandonedTempAudio(maxAgeMs = 24 * 60 * 60 * 1000, dir = TEMP_AUDIO_DIR) {
   ensureTempAudioDir(dir);

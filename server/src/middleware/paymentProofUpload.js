@@ -1,4 +1,5 @@
 import multer from 'multer';
+import { isBlobStorageConfigured } from '../services/blobStorage.js';
 import {
   buildPaymentProofFilename,
   ensurePaymentProofDir,
@@ -11,30 +12,40 @@ export const MAX_PROOF_FILES_PER_CONFIRMATION = 20;
 
 /**
  * Builds authenticated payment-proof upload middleware.
- * @param {{ maxFileSizeBytes?: number, uploadDir?: string }} [options]
+ * Uses memoryStorage when Vercel Blob storage is active (serverless),
+ * and diskStorage when writing to a local directory.
+ * @param {{ maxFileSizeBytes?: number, uploadDir?: string, useMemoryStorage?: boolean }} [options]
  */
 export function createPaymentProofUploadMiddleware(options = {}) {
   const maxFileSizeBytes = options.maxFileSizeBytes || DEFAULT_MAX_FILE_SIZE_BYTES;
   const uploadDir = options.uploadDir || PAYMENT_PROOF_DIR;
+  const useMemoryStorage =
+    options.useMemoryStorage !== undefined
+      ? options.useMemoryStorage
+      : !options.uploadDir && isBlobStorageConfigured();
+
+  const storage = useMemoryStorage
+    ? multer.memoryStorage()
+    : multer.diskStorage({
+        destination(_req, _file, callback) {
+          try {
+            ensurePaymentProofDir(uploadDir);
+            callback(null, uploadDir);
+          } catch (error) {
+            callback(error);
+          }
+        },
+        filename(_req, file, callback) {
+          try {
+            callback(null, buildPaymentProofFilename(file.mimetype, file.originalname));
+          } catch (error) {
+            callback(error);
+          }
+        }
+      });
 
   const upload = multer({
-    storage: multer.diskStorage({
-      destination(_req, _file, callback) {
-        try {
-          ensurePaymentProofDir(uploadDir);
-          callback(null, uploadDir);
-        } catch (error) {
-          callback(error);
-        }
-      },
-      filename(_req, file, callback) {
-        try {
-          callback(null, buildPaymentProofFilename(file.mimetype, file.originalname));
-        } catch (error) {
-          callback(error);
-        }
-      }
-    }),
+    storage,
     limits: {
       fileSize: maxFileSizeBytes,
       files: MAX_PROOF_FILES_PER_CONFIRMATION

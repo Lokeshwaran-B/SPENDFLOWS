@@ -19,7 +19,7 @@ function safeErrorCode(error) {
 
 export async function removeApprovedExpenseProof(
   expense,
-  { ExpenseModel = Expense, deleteFile = deletePaymentProofFile, directory } = {}
+  { ExpenseModel = Expense, deleteFile = deletePaymentProofFile, directory, blobClient } = {}
 ) {
   if (expense?.status !== 'approved' || !expense.proofFilename) return false;
 
@@ -35,7 +35,7 @@ export async function removeApprovedExpenseProof(
       expense.proofCleanupPending = true;
     }
 
-    await deleteFile(filename, directory);
+    await deleteFile(filename, directory, { blobClient });
   } catch (error) {
     try {
       const updated = await ExpenseModel.findOneAndUpdate(
@@ -76,7 +76,8 @@ export async function removeApprovedExpenseProof(
 export async function retryPendingPaymentProofCleanup({
   ExpenseModel = Expense,
   deleteFile = deletePaymentProofFile,
-  directory
+  directory,
+  blobClient
 } = {}) {
   const expenses = await ExpenseModel.find({
     status: 'approved',
@@ -84,7 +85,14 @@ export async function retryPendingPaymentProofCleanup({
   });
   let removed = 0;
   for (const expense of expenses) {
-    if (await removeApprovedExpenseProof(expense, { ExpenseModel, deleteFile, directory })) {
+    if (
+      await removeApprovedExpenseProof(expense, {
+        ExpenseModel,
+        deleteFile,
+        directory,
+        blobClient
+      })
+    ) {
       removed += 1;
     }
   }

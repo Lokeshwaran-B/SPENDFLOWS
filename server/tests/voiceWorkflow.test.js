@@ -457,6 +457,9 @@ test('End-to-end voice expense workflow: Arun -> Client A -> Gemini -> Confirm -
     });
     assert.equal(processRes.status, 200);
     assert.equal(processRes.body.session.status, 'extracted');
+    assert.equal(processRes.body.session.audioDeleted, true);
+    assert.equal(processRes.body.session.tempFilePath, undefined);
+    assert.equal(fs.readdirSync(tempDir).length, 0);
     assert.equal(processRes.body.session.extractedExpenses.length, 3);
     assert.equal(processRes.body.session.extractedTotalAmount, 3300);
     // 4. Before confirmation, zero Expense documents exist
@@ -1056,5 +1059,197 @@ test('Gemini service enforces configured timeout, retries transient errors safel
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Vercel Blob storage lifecycle deletes temp audio after extraction and deletes proof on admin approval', async () => {
+  const store = createWorkflowStore();
+  await seedAdminFromEnv(
+    {
+      ADMIN_EMAIL: 'admin-blob@spendflow.io',
+      ADMIN_PASSWORD: 'AdminBlobPassword123!'
+    },
+    store.UserModel
+  );
+
+  const blobObjects = new Map();
+  const mockBlobClient = {
+    async put(pathname, body, options = {}) {
+      const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
+      const url = `https://demo-store.private.blob.vercel-storage.com/${pathname}`;
+      blobObjects.set(url, {
+        pathname,
+        buffer,
+        contentType: options.contentType || 'application/octet-stream'
+      });
+      return { url, pathname };
+    },
+    async get(urlOrPathname) {
+      let key = urlOrPathname;
+      if (!blobObjects.has(key)) {
+        for (const [candidateUrl, entry] of blobObjects.entries()) {
+          if (entry.pathname === urlOrPathname) {
+            key = candidateUrl;
+            break;
+          }
+        }
+      }
+      const entry = blobObjects.get(key);
+      if (!entry) return null;
+      return {
+        statusCode: 200,
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue(entry.buffer);
+            controller.close();
+          }
+        }),
+        blob: {
+          url: key,
+          pathname: entry.pathname,
+          contentType: entry.contentType,
+          size: entry.buffer.length
+        }
+      };
+    },
+    async del(urlOrPathname) {
+      if (blobObjects.has(urlOrPathname)) {
+        blobObjects.delete(urlOrPathname);
+        return;
+      }
+      for (const [candidateUrl, entry] of blobObjects.entries()) {
+        if (entry.pathname === urlOrPathname) {
+          blobObjects.delete(candidateUrl);
+        }
+      }
+    }
+  };
+
+  let receivedAudioBufferLength = 0;
+  const mockGeminiService = {
+    async processAudioFile({ buffer }) {
+      receivedAudioBufferLength = buffer ? buffer.length : 0;
+      return validateExtractedExpensesPayload({
+        transcript: 'Office mouse 1200 rupees',
+        expenses: [
+          {
+            category: 'Equipment',
+            amount: 1200,
+            currency: 'INR',
+            description: 'Office mouse',
+            expenseDate: '2026-12-18'
+          }
+        ]
+      });
+    },
+    async verifyPaymentProofAmount({ expectedAmount }) {
+      return {
+        amountVisible: true,
+        detectedAmount: 1200,
+        expectedAmount: Number(expectedAmount),
+        currency: 'INR',
+        paymentApp: 'GPay',
+        matches: Number(expectedAmount) === 1200
+      };
+    }
+  };
+
+  const app = createApp({
+    jwtSecret: TEST_JWT_SECRET,
+    blobClient: mockBlobClient,
+    geminiService: mockGeminiService,
+    UserModel: store.UserModel,
+    ProjectModel: store.ProjectModel,
+    ExpenseModel: store.ExpenseModel,
+    AudioSessionModel: store.AudioSessionModel
+  });
+  const server = app.listen(0);
+
+  try {
+    const empRes = await requestJson(server, 'POST', '/api/auth/employee/register', {
+      body: { name: 'Blob User', email: 'blob-user@company.com', password: 'Password123!' }
+    });
+    const adminRes = await requestJson(server, 'POST', '/api/auth/admin/login', {
+      body: { email: 'admin-blob@spendflow.io', password: 'AdminBlobPassword123!' }
+    });
+    const empToken = empRes.body.token;
+    const adminToken = adminRes.body.token;
+
+    const projRes = await requestJson(server, 'POST', '/api/admin/projects', {
+      token: adminToken,
+      body: {
+        name: 'Cloud Deployment',
+        code: 'CLOUD-1',
+        budget: 50000,
+        assignedEmployees: [empRes.body.user.id]
+      }
+    });
+    assert.equal(projRes.status, 201);
+
+    // 1. Upload audio -> stored temporarily in Vercel Blob
+    const uploadRes = await uploadMultipartAudio(server, {
+      token: empToken,
+      projectId: projRes.body.project._id,
+      filename: 'cloud.webm',
+      contentType: 'audio/webm',
+      buffer: Buffer.from('BLOB_AUDIO_PAYLOAD')
+    });
+    assert.equal(uploadRes.status, 201);
+    assert.equal(blobObjects.size, 1);
+    const sessionId = uploadRes.body.session._id;
+
+    // 2. Process audio -> Gemini receives Blob audio, then temp audio Blob is immediately deleted
+    const procRes = await requestJson(server, 'POST', `/api/audio-expenses/${sessionId}/process`, {
+      token: empToken,
+      body: {}
+    });
+    assert.equal(procRes.status, 200);
+    assert.equal(receivedAudioBufferLength, Buffer.from('BLOB_AUDIO_PAYLOAD').length);
+    assert.equal(procRes.body.session.audioDeleted, true);
+    assert.equal(blobObjects.size, 0);
+
+    // 3. Confirm with GPay PNG proof -> stored temporarily in Vercel Blob
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const confirmForm = new FormData();
+    confirmForm.append(
+      'expenses',
+      JSON.stringify(
+        procRes.body.session.extractedExpenses.map((row) => ({
+          ...row,
+          paymentType: 'UPI / GPay'
+        }))
+      )
+    );
+    confirmForm.append('proof_0', new Blob([pngHeader], { type: 'image/png' }), 'gpay-1200.png');
+    const confirmRes = await requestMultipart(
+      server,
+      'POST',
+      `/api/audio-expenses/${sessionId}/confirm`,
+      { token: empToken, formData: confirmForm }
+    );
+    assert.equal(confirmRes.status, 201);
+    assert.equal(blobObjects.size, 1);
+    const expenseId = confirmRes.body.expenses[0]._id;
+
+    // 4. Admin can view the pending proof streamed from Blob
+    const adminProofRes = await requestBinary(
+      server,
+      `/api/expenses/${expenseId}/payment-proof`,
+      adminToken
+    );
+    assert.equal(adminProofRes.status, 200);
+    assert.equal(adminProofRes.body.equals(pngHeader), true);
+
+    // 5. Admin approves expense -> proof Blob is automatically deleted
+    const approveRes = await requestJson(server, 'PATCH', `/api/admin/expenses/${expenseId}/approve`, {
+      token: adminToken,
+      body: { note: 'Verified GPay screenshot' }
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(blobObjects.size, 0);
+    assert.equal(store.expenses[0].proofFilename, '');
+    assert.ok(store.expenses[0].proofRemovedAt);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

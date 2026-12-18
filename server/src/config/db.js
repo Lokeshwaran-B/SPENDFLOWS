@@ -10,22 +10,27 @@ const READY_STATE_LABELS = {
 const INITIAL_BACKOFF_MS = 5000;
 const MAX_BACKOFF_MS = 60000;
 
-const managerState = {
-  activeUri: '',
-  inFlightConnectPromise: null,
-  reconnectTimer: null,
-  reconnectAttempts: 0,
-  autoReconnect: false,
-  isReconnecting: false,
-  isShuttingDown: false,
-  lastDbError: null,
-  lastConnectedAt: null,
-  lastDisconnectedAt: null,
-  lastErrorAt: null,
-  onFailure: null
-};
+const globalScope = globalThis;
+const managerState =
+  globalScope.__spendflowDbManagerState ||
+  (globalScope.__spendflowDbManagerState = {
+    activeUri: '',
+    inFlightConnectPromise: null,
+    reconnectTimer: null,
+    reconnectAttempts: 0,
+    autoReconnect: false,
+    isReconnecting: false,
+    isShuttingDown: false,
+    lastDbError: null,
+    lastConnectedAt: null,
+    lastDisconnectedAt: null,
+    lastErrorAt: null,
+    onFailure: null
+  });
 
-const registeredConnections = new WeakSet();
+const registeredConnections =
+  globalScope.__spendflowRegisteredConnections ||
+  (globalScope.__spendflowRegisteredConnections = new WeakSet());
 
 /**
  * Returns a safe MongoDB error message suitable for logs and health diagnostics.
@@ -370,11 +375,12 @@ export async function connectDB(uri, mongooseInstance = mongoose) {
 
   managerState.inFlightConnectPromise = (async () => {
     try {
+      const isServerless = process.env.VERCEL === '1';
       const conn = await mongooseInstance.connect(uri, {
         serverSelectionTimeoutMS: 10000,
         connectTimeoutMS: 10000,
         socketTimeoutMS: 45000,
-        maxPoolSize: 10,
+        maxPoolSize: isServerless ? 5 : 10,
         minPoolSize: 0,
         maxIdleTimeMS: 60000,
         heartbeatFrequencyMS: 10000,

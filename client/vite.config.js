@@ -30,6 +30,8 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [react()],
     server: {
+      host: true,
+      allowedHosts: true,
       port: 5173,
       strictPort: true,
       proxy: {

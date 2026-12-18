@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { GoogleGenAI, Type } from '@google/genai';
+import { readTempAudioBuffer } from './audioStorage.js';
 
 const EXPENSE_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -276,12 +277,17 @@ export function createGeminiExpenseService(options = {}) {
     }
   }
 
-  async function processAudioFile({ filePath, mimeType, projectName = '', referenceDate = new Date() }) {
-    if (!filePath || !fs.existsSync(filePath)) {
-      throw new Error('Temporary audio file is missing on the server');
+  async function processAudioFile({
+    filePath,
+    buffer,
+    mimeType,
+    projectName = '',
+    referenceDate = new Date()
+  }) {
+    let audioBuffer = buffer;
+    if (!audioBuffer) {
+      audioBuffer = await readTempAudioBuffer(filePath);
     }
-
-    const audioBuffer = await fs.promises.readFile(filePath);
     if (!audioBuffer.length) {
       throw new Error('Audio recording is empty');
     }

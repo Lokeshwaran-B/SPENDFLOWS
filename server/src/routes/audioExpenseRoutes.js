@@ -7,15 +7,20 @@ import { Project } from '../models/Project.js';
 import {
   deleteTempAudioFile,
   normalizeAudioMimeType,
-  sanitizeOriginalFilename
+  readTempAudioBuffer,
+  sanitizeOriginalFilename,
+  saveTempAudioBuffer
 } from '../services/audioStorage.js';
+import { isBlobUrl } from '../services/blobStorage.js';
 import {
+  buildPaymentProofFilename,
   deletePaymentProofFile,
   getPaymentProofExtension,
   hasValidPaymentProofBufferSignature,
   hasValidPaymentProofSignature,
   resolvePaymentProofPath,
-  sanitizePaymentProofName
+  sanitizePaymentProofName,
+  savePaymentProofBuffer
 } from '../services/paymentProofStorage.js';
 import { recalculateProjectBudget } from '../services/budgetService.js';
 import { MAX_PROOF_FILES_PER_CONFIRMATION } from '../middleware/paymentProofUpload.js';
@@ -139,11 +144,11 @@ function parseConfirmedExpenses(body) {
   return expenses;
 }
 
-async function cleanupUploadedProofFiles(files = [], directory) {
+async function cleanupUploadedProofFiles(files = [], directory, blobClient) {
   for (const file of files) {
     if (!file?.filename) continue;
     try {
-      await deletePaymentProofFile(file.filename, directory);
+      await deletePaymentProofFile(file.filename, directory, { blobClient });
     } catch (error) {
       const code = String(error?.code || error?.name || 'UnknownError').replace(/[^a-zA-Z0-9_-]/g, '');
       console.error(`Uncommitted payment proof cleanup failed (${code}).`);
@@ -160,9 +165,11 @@ export function createAudioExpenseRouter({
   ProjectModel = Project,
   audioUploadMiddleware,
   paymentProofUploadMiddleware = (_req, _res, next) => next(),
+  audioUploadDir,
   paymentProofStorageDir,
+  blobClient,
   geminiService,
-  audioRetentionPolicy = 'delete_after_confirm',
+  audioRetentionPolicy = 'delete_after_extract',
   requireAuth
 }) {
   const router = express.Router();
@@ -270,9 +277,10 @@ export function createAudioExpenseRouter({
 
   router.post('/upload', audioUploadMiddleware, async (req, res, next) => {
     const uploadedFile = req.file;
+    let storedTempFilePath = uploadedFile?.path || '';
     const cleanupUploaded = async () => {
-      if (uploadedFile?.path) {
-        await deleteTempAudioFile(uploadedFile.path);
+      if (storedTempFilePath) {
+        await deleteTempAudioFile(storedTempFilePath, { blobClient });
       }
     };
 
@@ -353,6 +361,16 @@ export function createAudioExpenseRouter({
         normalizeAudioMimeType(uploadedFile.mimetype, uploadedFile.originalname) ||
         uploadedFile.mimetype;
 
+      if (!storedTempFilePath && uploadedFile.buffer) {
+        storedTempFilePath = await saveTempAudioBuffer({
+          buffer: uploadedFile.buffer,
+          mimeType,
+          originalName: uploadedFile.originalname,
+          uploadDir: audioUploadDir,
+          blobClient
+        });
+      }
+
       const session = await AudioSessionModel.create({
         sessionCode,
         employeeId: req.user.id,
@@ -361,7 +379,7 @@ export function createAudioExpenseRouter({
         originalFilename: sanitizeOriginalFilename(uploadedFile.originalname),
         mimeType,
         fileSizeBytes: uploadedFile.size,
-        tempFilePath: uploadedFile.path,
+        tempFilePath: storedTempFilePath,
         status: 'uploaded',
         uploadedAt: new Date()
       });
@@ -415,6 +433,13 @@ export function createAudioExpenseRouter({
         });
       }
 
+      if (!session.tempFilePath) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Temporary audio has already been deleted after transcription and extraction.'
+        });
+      }
+
       const project = await ProjectModel.findById(session.projectId);
       if (!project || !isEmployeeAssignedToProject(project, req.user.id)) {
         return res.status(403).json({
@@ -427,8 +452,13 @@ export function createAudioExpenseRouter({
       session.errorMessage = '';
       await session.save();
 
+      const audioBuffer = isBlobUrl(session.tempFilePath)
+        ? await readTempAudioBuffer(session.tempFilePath, { blobClient })
+        : undefined;
+
       const extracted = await geminiService.processAudioFile({
         filePath: session.tempFilePath,
+        buffer: audioBuffer,
         mimeType: session.mimeType,
         projectName: project.name,
         referenceDate: session.uploadedAt || new Date()
@@ -442,6 +472,22 @@ export function createAudioExpenseRouter({
       session.status = 'extracted';
       session.processedAt = new Date();
       session.errorMessage = '';
+
+      if (audioRetentionPolicy !== 'retain' && session.tempFilePath) {
+        try {
+          const deletion = await deleteTempAudioFile(session.tempFilePath, { blobClient });
+          session.audioDeleted = deletion.deleted;
+          session.audioDeletedAt = deletion.deletedAt;
+          session.audioDeletionError = deletion.error;
+          if (deletion.deleted) {
+            session.tempFilePath = '';
+          }
+        } catch (cleanupError) {
+          const code = String(cleanupError?.code || cleanupError?.name || 'UnknownError').replace(/[^a-zA-Z0-9_-]/g, '');
+          console.error(`Extracted audio cleanup failed (${code}).`);
+        }
+      }
+
       await session.save();
 
       return res.status(200).json({
@@ -563,6 +609,7 @@ export function createAudioExpenseRouter({
       let claimedLock = false;
       let committed = false;
       let createdExpenses = [];
+      const savedProofFiles = [];
 
       try {
         const validatedItems = validateConfirmedExpenses(parseConfirmedExpenses(req.body));
@@ -575,13 +622,28 @@ export function createAudioExpenseRouter({
               statusCode: 400
             });
           }
-          const filePath = resolvePaymentProofPath(file.filename, paymentProofStorageDir);
-          if (!(await hasValidPaymentProofSignature(filePath, file.mimetype))) {
-            throw Object.assign(
-              new Error('The file contents do not match the selected image or PDF type'),
-              { statusCode: 400 }
-            );
+
+          if (file.buffer) {
+            if (!hasValidPaymentProofBufferSignature(file.buffer.subarray(0, 12), file.mimetype)) {
+              throw Object.assign(
+                new Error('The file contents do not match the selected image or PDF type'),
+                { statusCode: 400 }
+              );
+            }
+            if (!file.filename) {
+              file.filename = buildPaymentProofFilename(file.mimetype, file.originalname);
+            }
+          } else {
+            savedProofFiles.push(file);
+            const filePath = resolvePaymentProofPath(file.filename, paymentProofStorageDir);
+            if (!(await hasValidPaymentProofSignature(filePath, file.mimetype))) {
+              throw Object.assign(
+                new Error('The file contents do not match the selected image or PDF type'),
+                { statusCode: 400 }
+              );
+            }
           }
+
           proofsByIndex.set(expenseIndex, file);
         }
 
@@ -596,13 +658,19 @@ export function createAudioExpenseRouter({
           }
 
           if (typeof geminiService?.verifyPaymentProofAmount === 'function') {
-            const filePath = resolvePaymentProofPath(file.filename, paymentProofStorageDir);
-            const verification = await geminiService.verifyPaymentProofAmount({
-              filePath,
-              mimeType: file.mimetype,
-              expectedAmount: item.amount,
-              expectedCurrency: item.currency
-            });
+            const verification = file.buffer
+              ? await geminiService.verifyPaymentProofAmount({
+                  buffer: file.buffer,
+                  mimeType: file.mimetype,
+                  expectedAmount: item.amount,
+                  expectedCurrency: item.currency
+                })
+              : await geminiService.verifyPaymentProofAmount({
+                  filePath: resolvePaymentProofPath(file.filename, paymentProofStorageDir),
+                  mimeType: file.mimetype,
+                  expectedAmount: item.amount,
+                  expectedCurrency: item.currency
+                });
             if (!verification?.amountVisible || verification.detectedAmount === null) {
               throw Object.assign(
                 new Error(
@@ -619,6 +687,19 @@ export function createAudioExpenseRouter({
                 { statusCode: 400 }
               );
             }
+          }
+        }
+
+        for (const file of proofsByIndex.values()) {
+          if (file.buffer) {
+            await savePaymentProofBuffer({
+              buffer: file.buffer,
+              filename: file.filename,
+              mimeType: file.mimetype,
+              directory: paymentProofStorageDir,
+              blobClient
+            });
+            savedProofFiles.push(file);
           }
         }
 
@@ -752,9 +833,9 @@ export function createAudioExpenseRouter({
         committed = true;
         claimedLock = false;
 
-        if (audioRetentionPolicy === 'delete_after_confirm' && session.tempFilePath) {
+        if (audioRetentionPolicy !== 'retain' && session.tempFilePath) {
           try {
-            const deletion = await deleteTempAudioFile(session.tempFilePath);
+            const deletion = await deleteTempAudioFile(session.tempFilePath, { blobClient });
             session.audioDeleted = deletion.deleted;
             session.audioDeletedAt = deletion.deletedAt;
             session.audioDeletionError = deletion.error;
@@ -785,7 +866,7 @@ export function createAudioExpenseRouter({
               console.error(`Expense confirmation rollback failed (${code}).`);
             }
           }
-          await cleanupUploadedProofFiles(req.files, paymentProofStorageDir);
+          await cleanupUploadedProofFiles(savedProofFiles, paymentProofStorageDir, blobClient);
           if (claimedLock && session) {
             session.status = 'extracted';
             await session.save().catch(() => {});
