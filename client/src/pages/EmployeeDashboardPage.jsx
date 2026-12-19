@@ -6,7 +6,9 @@ import {
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { VoiceExpenseSection } from '../components/VoiceExpenseSection.jsx';
+import { SortableTableHeader, TablePagination } from '../components/TableControls.jsx';
 import { formatCurrency, formatDate } from '../utils/format.js';
+import { sortRows } from '../utils/table.js';
 
 export function EmployeeDashboardPage() {
   const { user } = useAuth();
@@ -16,6 +18,9 @@ export function EmployeeDashboardPage() {
     pendingAmount: 0,
     rejectedAmount: 0
   });
+  const [sort, setSort] = useState({ key: '', direction: 'asc' });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [filters, setFilters] = useState({
     projectId: 'all',
     category: '',
@@ -55,10 +60,49 @@ export function EmployeeDashboardPage() {
     loadDashboard(filters);
   }, [loadDashboard, filters]);
 
+  useEffect(() => {
+    setPage(1);
+  }, [filters]);
+
+  useEffect(() => {
+    setPage((current) => Math.min(current, Math.max(1, Math.ceil(expenses.length / pageSize))));
+  }, [expenses.length, pageSize]);
+
   const categories = useMemo(() => {
     const set = new Set(expenses.map((e) => e.category).filter(Boolean));
     return Array.from(set);
   }, [expenses]);
+
+  const visibleExpenses = useMemo(() => {
+    const sorted = sortRows(expenses, sort, (expense, key) => {
+      const date = expense.expenseDate || expense.createdAt;
+      const values = {
+        date: date ? new Date(date).getTime() : null,
+        project: expense.projectId?.name || '',
+        category: expense.category || '',
+        description: expense.description || expense.name || '',
+        amount: Number(expense.amount) || 0,
+        proof: expense.proofRemovedAt
+          ? 'Proof removed after approval'
+          : expense.proofFilename
+            ? expense.proofCleanupPending
+              ? 'Proof uploaded (cleanup pending)'
+              : 'Proof uploaded'
+            : 'Proof not uploaded',
+        status: expense.status || ''
+      };
+      return values[key];
+    });
+    return sorted.slice((page - 1) * pageSize, page * pageSize);
+  }, [expenses, sort, page, pageSize]);
+
+  function handleSort(key) {
+    setSort((current) => ({
+      key,
+      direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc'
+    }));
+    setPage(1);
+  }
 
   return (
     <>
@@ -211,18 +255,20 @@ export function EmployeeDashboardPage() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Date</th>
-                  <th>Project</th>
-                  <th>Category</th>
-                  <th>Description</th>
-                  <th>Amount</th>
-                  <th>Payment Proof</th>
-                  <th>Status</th>
+                  <th scope="col">S. No.</th>
+                  <SortableTableHeader label="Date" sortKey="date" sort={sort} onSort={handleSort} />
+                  <SortableTableHeader label="Project" sortKey="project" sort={sort} onSort={handleSort} />
+                  <SortableTableHeader label="Category" sortKey="category" sort={sort} onSort={handleSort} />
+                  <SortableTableHeader label="Description" sortKey="description" sort={sort} onSort={handleSort} />
+                  <SortableTableHeader label="Amount" sortKey="amount" sort={sort} onSort={handleSort} />
+                  <SortableTableHeader label="Payment Proof" sortKey="proof" sort={sort} onSort={handleSort} />
+                  <SortableTableHeader label="Status" sortKey="status" sort={sort} onSort={handleSort} />
                 </tr>
               </thead>
               <tbody>
-                {expenses.map((expense) => (
+                {visibleExpenses.map((expense, index) => (
                   <tr key={expense._id}>
+                    <td>{(page - 1) * pageSize + index + 1}</td>
                     <td>{formatDate(expense.expenseDate)}</td>
                     <td>{expense.projectId?.name || '—'}</td>
                     <td>{expense.category}</td>
@@ -266,6 +312,15 @@ export function EmployeeDashboardPage() {
               </tbody>
             </table>
           </div>
+        )}
+        {expenses.length > 0 && (
+          <TablePagination
+            page={page}
+            setPage={setPage}
+            pageSize={pageSize}
+            setPageSize={setPageSize}
+            totalItems={expenses.length}
+          />
         )}
       </section>
     </>

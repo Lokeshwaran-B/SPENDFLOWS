@@ -29,6 +29,8 @@ import {
   exportProjectBudgetsToExcel,
   getUniqueEmployeeNames
 } from '../utils/excelExport.js';
+import { SortableTableHeader, TablePagination } from '../components/TableControls.jsx';
+import { sortRows } from '../utils/table.js';
 import {
   formatCurrency,
   formatDate,
@@ -46,6 +48,12 @@ export function AdminDashboardPage() {
     employeeId: 'all',
     month: 'all'
   });
+  const [projectSort, setProjectSort] = useState({ key: '', direction: 'asc' });
+  const [expenseSort, setExpenseSort] = useState({ key: '', direction: 'asc' });
+  const [projectPage, setProjectPage] = useState(1);
+  const [expensePage, setExpensePage] = useState(1);
+  const [projectPageSize, setProjectPageSize] = useState(10);
+  const [expensePageSize, setExpensePageSize] = useState(10);
 
   const [selectedIds, setSelectedIds] = useState([]);
   const [rejectTarget, setRejectTarget] = useState(null); // { mode: 'single'|'bulk', expenseId? }
@@ -95,6 +103,11 @@ export function AdminDashboardPage() {
     loadAll(filters);
   }, [loadAll, filters]);
 
+  useEffect(() => {
+    setProjectPage(1);
+    setExpensePage(1);
+  }, [filters]);
+
   const summary = dashboard?.summary || {
     employeesCount: 0,
     projectsCount: 0,
@@ -105,6 +118,55 @@ export function AdminDashboardPage() {
   const projects = dashboard?.projects || [];
   const employees = dashboard?.employees || [];
   const allExpenses = dashboard?.expenses || [];
+
+  const visibleProjects = useMemo(() => {
+    const sorted = sortRows(projects, projectSort, (project, key) => {
+      const client =
+        project.clientName ||
+        (typeof project.client === 'string' ? project.client : project.client?.name) ||
+        project.code ||
+        '—';
+      const values = {
+        name: project.name || '',
+        client,
+        budget: Number(project.budget) || 0,
+        approvedSpent: Number(project.approvedSpent) || 0,
+        pendingReserved: Number(project.pendingReserved) || 0,
+        rejectedAmount: Number(project.rejectedAmount) || 0,
+        remainingBudget: (Number(project.budget) || 0) - (Number(project.approvedSpent) || 0),
+        employees: getUniqueEmployeeNames(project.assignedEmployees).join(', '),
+        status: project.status || ''
+      };
+      return values[key];
+    });
+    return sorted.slice((projectPage - 1) * projectPageSize, projectPage * projectPageSize);
+  }, [projects, projectSort, projectPage, projectPageSize]);
+
+  const visibleExpenses = useMemo(() => {
+    const sorted = sortRows(filteredExpenses, expenseSort, (expense, key) => {
+      const date = expense.expenseDate || expense.createdAt;
+      const values = {
+        employee: expense.employeeId?.name || '',
+        project: expense.projectId?.name || '',
+        month: date ? new Date(date).getTime() : null,
+        category: expense.category || '',
+        description: expense.description || expense.name || '',
+        amount: Number(expense.amount) || 0,
+        status: expense.status || ''
+      };
+      return values[key];
+    });
+    return sorted.slice((expensePage - 1) * expensePageSize, expensePage * expensePageSize);
+  }, [filteredExpenses, expenseSort, expensePage, expensePageSize]);
+
+  useEffect(() => {
+    setProjectPage((current) =>
+      Math.min(current, Math.max(1, Math.ceil(projects.length / projectPageSize)))
+    );
+    setExpensePage((current) =>
+      Math.min(current, Math.max(1, Math.ceil(filteredExpenses.length / expensePageSize)))
+    );
+  }, [projects.length, filteredExpenses.length, projectPageSize, expensePageSize]);
 
   const pendingExpenses = useMemo(
     () => allExpenses.filter((e) => e.status === 'pending'),
@@ -124,6 +186,14 @@ export function AdminDashboardPage() {
       .sort(([a], [b]) => b.localeCompare(a))
       .map(([value, label]) => ({ value, label }));
   }, [allExpenses]);
+
+  function handleSort(setSort, setPage, key) {
+    setSort((current) => ({
+      key,
+      direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc'
+    }));
+    setPage(1);
+  }
 
   function toggleSelectExpense(id) {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -824,24 +894,75 @@ export function AdminDashboardPage() {
           <table className="project-budget-table">
             <thead>
               <tr>
-                <th scope="col">Project Name</th>
-                <th scope="col">Client</th>
-                <th scope="col" className="financial-cell">Total Budget</th>
-                <th scope="col" className="financial-cell">Approved Spent</th>
-                <th scope="col" className="financial-cell">Pending Reserved</th>
-                <th scope="col" className="financial-cell">Rejected</th>
-                <th scope="col" className="financial-cell">Remaining Budget</th>
-                <th scope="col">Assigned Employees</th>
-                <th scope="col">Status</th>
+                <th scope="col">S. No.</th>
+                <SortableTableHeader
+                  label="Project Name"
+                  sortKey="name"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                />
+                <SortableTableHeader
+                  label="Client"
+                  sortKey="client"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                />
+                <SortableTableHeader
+                  label="Total Budget"
+                  sortKey="budget"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                  className="financial-cell"
+                />
+                <SortableTableHeader
+                  label="Approved Spent"
+                  sortKey="approvedSpent"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                  className="financial-cell"
+                />
+                <SortableTableHeader
+                  label="Pending Reserved"
+                  sortKey="pendingReserved"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                  className="financial-cell"
+                />
+                <SortableTableHeader
+                  label="Rejected"
+                  sortKey="rejectedAmount"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                  className="financial-cell"
+                />
+                <SortableTableHeader
+                  label="Remaining Budget"
+                  sortKey="remainingBudget"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                  className="financial-cell"
+                />
+                <SortableTableHeader
+                  label="Assigned Employees"
+                  sortKey="employees"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                />
+                <SortableTableHeader
+                  label="Status"
+                  sortKey="status"
+                  sort={projectSort}
+                  onSort={(key) => handleSort(setProjectSort, setProjectPage, key)}
+                />
               </tr>
             </thead>
             <tbody>
               {projects.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="project-budget-empty">No projects yet.</td>
+                  <td colSpan={10} className="project-budget-empty">No projects yet.</td>
                 </tr>
               ) : (
-                projects.map((project) => {
+                visibleProjects.map((project, index) => {
                   const totalBudget = Number(project.budget) || 0;
                   const approvedSpent = Number(project.approvedSpent) || 0;
                   const pendingReserved = Number(project.pendingReserved) || 0;
@@ -857,6 +978,7 @@ export function AdminDashboardPage() {
 
                   return (
                     <tr key={project._id}>
+                      <td>{(projectPage - 1) * projectPageSize + index + 1}</td>
                       <td className="project-name-cell">
                         <strong>{project.name}</strong>
                         <span>{project.code}</span>
@@ -899,6 +1021,15 @@ export function AdminDashboardPage() {
             </tbody>
           </table>
         </div>
+        {projects.length > 0 && (
+          <TablePagination
+            page={projectPage}
+            setPage={setProjectPage}
+            pageSize={projectPageSize}
+            setPageSize={setProjectPageSize}
+            totalItems={projects.length}
+          />
+        )}
       </section>
 
       <section className="card">
@@ -983,18 +1114,55 @@ export function AdminDashboardPage() {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Employee</th>
-                <th>Project</th>
-                <th>Month &amp; Year</th>
-                <th>Category</th>
-                <th>Description</th>
-                <th>Amount</th>
-                <th>Status</th>
+                <th scope="col">S. No.</th>
+                <SortableTableHeader
+                  label="Employee"
+                  sortKey="employee"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
+                <SortableTableHeader
+                  label="Project"
+                  sortKey="project"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
+                <SortableTableHeader
+                  label="Month & Year"
+                  sortKey="month"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
+                <SortableTableHeader
+                  label="Category"
+                  sortKey="category"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
+                <SortableTableHeader
+                  label="Description"
+                  sortKey="description"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
+                <SortableTableHeader
+                  label="Amount"
+                  sortKey="amount"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
+                <SortableTableHeader
+                  label="Status"
+                  sortKey="status"
+                  sort={expenseSort}
+                  onSort={(key) => handleSort(setExpenseSort, setExpensePage, key)}
+                />
               </tr>
             </thead>
             <tbody>
-              {filteredExpenses.map((expense) => (
+              {visibleExpenses.map((expense, index) => (
                 <tr key={expense._id}>
+                  <td>{(expensePage - 1) * expensePageSize + index + 1}</td>
                   <td>{expense.employeeId?.name || '—'}</td>
                   <td>{expense.projectId?.name || '—'}</td>
                   <td>{formatMonthYear(expense.expenseDate || expense.createdAt)}</td>
@@ -1024,6 +1192,15 @@ export function AdminDashboardPage() {
             </tbody>
           </table>
         </div>
+        {filteredExpenses.length > 0 && (
+          <TablePagination
+            page={expensePage}
+            setPage={setExpensePage}
+            pageSize={expensePageSize}
+            setPageSize={setExpensePageSize}
+            totalItems={filteredExpenses.length}
+          />
+        )}
 
         {auditExpense && (
           <div className="session-detail-box">
